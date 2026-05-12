@@ -1,0 +1,201 @@
+import sys
+import os
+import time
+
+sys.stdout.reconfigure(encoding='utf-8')
+
+import pandas as pd
+import numpy as np
+from sklearn.model_selection import LeaveOneGroupOut
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import LogisticRegression
+from sklearn.svm import SVC
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, roc_auc_score
+import warnings
+
+warnings.filterwarnings('ignore')
+
+# ================= 配置区 =================
+FILE_PATH = r"E:\表情模仿2\多维特征提取\All_Trials_MultiDim_Features1.xlsx"
+CSV_CACHE = r"D:\表情模仿2机器\data_cache.csv"
+OUTPUT_DIR = r"D:\表情模仿2机器"
+
+TARGET_COLUMN = 'Empathy_Group'
+GROUP_COLUMN = 'Subject'
+CONDITION_COLUMN = 'condition'
+
+# 给每种情绪设定独立的条件前缀和特征
+EMOTION_CONFIGS = {
+    "Happy": {
+        "condition_prefix": "happy",
+        "features": [
+            'AU06_r_Slope', 'AU06_r_TimeToPeak', 'EAR_Peak', 'EAR_Slope', 
+            'Eye_Opening_Degree_Peak', 'Eyelid_Distance_Slope'
+        ]
+    },
+    "Sad": {
+        "condition_prefix": "sad",
+        "features": [
+            'AU15_r_Slope', 'AU04_r_TimeToPeak', 'Eye_Opening_Degree_Peak', 
+            'EAR_Peak', 'EAR_Slope', 'Eyelid_Distance_Slope'
+        ]
+    },
+    "Fear": {
+        "condition_prefix": "fear",
+        "features": [
+            'EAR_Slope', 'Eye_Opening_Degree_Peak', 'Eyelid_Distance_Slope', 
+            'AU06_r_Slope', 'AU06_r_Mean'
+        ]
+    },
+    "Neutral": {
+        "condition_prefix": "neutral",
+        "features": [
+            'AU06_r_TimeToPeak', 'AU06_r_Slope', 'AU04_r_TimeToPeak', 'Eye_Opening_Degree_Peak'
+        ]
+    }
+}
+# ==========================================
+
+def load_data():
+    """读取数据，优先使用 CSV 缓存加速"""
+    if os.path.exists(CSV_CACHE):
+        print(f"从 CSV 缓存读取: {CSV_CACHE}")
+        return pd.read_csv(CSV_CACHE)
+    else:
+        print(f"首次读取 Excel 文件 (较慢，约需几分钟)...")
+        t0 = time.time()
+        df = pd.read_excel(FILE_PATH, engine='openpyxl')
+        elapsed = time.time() - t0
+        print(f"  Excel 读取完成，耗时 {elapsed:.1f} 秒")
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        df.to_csv(CSV_CACHE, index=False)
+        print(f"  已缓存为 CSV: {CSV_CACHE}")
+        return df
+
+def evaluate_model_loso(model, X, y, groups):
+    """Leave-One-Subject-Out 交叉验证"""
+    logo = LeaveOneGroupOut()
+    
+    y_true_all = []
+    y_pred_all = []
+    y_prob_all = []
+
+    n_splits = len(np.unique(groups))
+    for i, (train_idx, test_idx) in enumerate(logo.split(X, y, groups)):
+        X_train, X_test = X[train_idx], X[test_idx]
+        y_train, y_test = y[train_idx], y[test_idx]
+
+        scaler = StandardScaler()
+        X_train_s = scaler.fit_transform(X_train)
+        X_test_s = scaler.transform(X_test)
+
+        model.fit(X_train_s, y_train)
+        
+        y_pred = model.predict(X_test_s)
+        y_pred_all.extend(y_pred)
+        
+        if hasattr(model, "predict_proba"):
+            y_prob_all.extend(model.predict_proba(X_test_s)[:, 1])
+        else:
+            y_prob_all.extend(model.decision_function(X_test_s))
+            
+        y_true_all.extend(y_test)
+
+    acc = accuracy_score(y_true_all, y_pred_all)
+    prec = precision_score(y_true_all, y_pred_all, zero_division=0)
+    rec = recall_score(y_true_all, y_pred_all, zero_division=0)
+    f1 = f1_score(y_true_all, y_pred_all, zero_division=0)
+    
+    try:
+        auc = roc_auc_score(y_true_all, y_prob_all)
+    except:
+        auc = np.nan
+
+    return acc, prec, rec, f1, auc
+
+def main():
+    print("=" * 60)
+    print("  Emotion-Specific Feature Models (LOSO-CV)")
+    print("=" * 60)
+    
+    df = load_data()
+    print(f"原始数据表形状: {df.shape}\n")
+
+    all_results = []
+
+    for emotion, config in EMOTION_CONFIGS.items():
+        print("*" * 50)
+        print(f" 训练情感条件: {emotion}")
+        print("*" * 50)
+        
+        prefix = config["condition_prefix"]
+        features = config["features"]
+        
+        # 筛选满足前缀的 condition，如 'happy40', 'happy60', 'happy80', 'happy100'
+        # 对 neutral 就是恰好是 'neutral'
+        df_filtered = df[df[CONDITION_COLUMN].astype(str).str.startswith(prefix)].copy()
+        
+        # 检查是否包含所有需要的列
+        required_cols = features + [TARGET_COLUMN, GROUP_COLUMN]
+        missing_cols = [col for col in required_cols if col not in df_filtered.columns]
+        if missing_cols:
+            print(f"  ❌ 缺失列: {missing_cols}，跳过此情感。")
+            continue
+            
+        analysis_df = df_filtered[required_cols].dropna()
+        
+        if len(analysis_df) == 0:
+            print("  ❌ 剔除空值后没有可用数据，跳过此情感。")
+            continue
+
+        X = analysis_df[features].values
+        y = analysis_df[TARGET_COLUMN].values
+        groups = analysis_df[GROUP_COLUMN].values
+        
+        num_subjects = len(np.unique(groups))
+        print(f"  特征列表: {features}")
+        print(f"  包含的子条件: {df_filtered[CONDITION_COLUMN].unique().tolist()}")
+        print(f"  有效 Trials: {len(X)}")
+        print(f"  有效被试数: {num_subjects}")
+        print(f"  标签分布: {dict(zip(*np.unique(y, return_counts=True)))}")
+
+        models = {
+            "Logistic Regression": LogisticRegression(C=0.1, class_weight='balanced', random_state=42),
+            "SVM (Linear)": SVC(kernel='linear', C=0.1, class_weight='balanced', probability=True, random_state=42),
+            "Random Forest": RandomForestClassifier(n_estimators=100, max_depth=3, min_samples_leaf=5, class_weight='balanced', random_state=42)
+        }
+
+        print("\n  模型评估中...")
+        for name, model in models.items():
+            t0 = time.time()
+            acc, prec, rec, f1, auc = evaluate_model_loso(model, X, y, groups)
+            elapsed = time.time() - t0
+            print(f"  -> {name} 耗时{elapsed:.1f}s | Acc={acc*100:.2f}%, F1={f1:.4f}, AUC={auc:.4f}")
+            
+            all_results.append({
+                "Emotion": emotion,
+                "Model": name,
+                "Accuracy": f"{acc*100:.2f}%",
+                "Precision": f"{prec:.4f}",
+                "Recall": f"{rec:.4f}",
+                "F1": f"{f1:.4f}",
+                "AUC": f"{auc:.4f}"
+            })
+        print()
+
+    # 结果汇总
+    print("=" * 60)
+    print("  LOSO-CV Trial-Level Results Summary")
+    print("=" * 60)
+    results_df = pd.DataFrame(all_results)
+    print(results_df.to_string(index=False))
+
+    # 保存 Excel
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    output_path = os.path.join(OUTPUT_DIR, "LOSO_CV_EmotionSpecific_Results.xlsx")
+    results_df.to_excel(output_path, index=False)
+    print(f"\n全部结果已保存至: {output_path}")
+
+if __name__ == "__main__":
+    main()
